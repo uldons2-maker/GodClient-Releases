@@ -1,0 +1,104 @@
+name: GodClient macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/godclient-macos.yml'
+      - 'source/**'
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: luanti-org/luanti
+          ref: 15baa4508b1ccec45034bf2d054f92c679a78e19
+          path: engine
+      - name: Apply GodClient source changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import base64,gzip,os,pathlib; p=pathlib.Path(os.environ["GITHUB_WORKSPACE"])/"source/GodClient-source.patch.gz.b64"; (pathlib.Path(os.environ["RUNNER_TEMP"])/"godclient.patch").write_bytes(gzip.decompress(base64.b64decode(p.read_bytes())))'
+          git apply --binary "$RUNNER_TEMP/godclient.patch"
+      - name: Download engine dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="macos11.3_${TARGET_ARCH}_deps.tar.gz"
+          curl -fL --retry 3 "https://github.com/luanti-org/luanti_macos_deps/releases/download/latest/${archive}" -o "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C /Users/Shared
+          test -d "/Users/Shared/macos11.3_${TARGET_ARCH}_deps/lib"
+      - name: Prepare GodClient icon and app name
+        shell: bash
+        run: |
+          set -euo pipefail
+          iconset="$RUNNER_TEMP/GodClient.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" textures/base/pack/godclient_logo.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" textures/base/pack/godclient_logo.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" -o misc/luanti-icon.icns
+          sed -i '' 's/org\.luanti\.luanti/org.godclient.client/' misc/macos/Info.plist.in
+      - name: Build and install app
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="/Users/Shared/macos11.3_${TARGET_ARCH}_deps"
+          export CMAKE_PREFIX_PATH="$deps"
+          cmake -S . -B build-macos -G 'Unix Makefiles' \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.3 -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/godclient-install" \
+            -DRUN_IN_PLACE=FALSE -DBUILD_SERVER=FALSE -DBUILD_UNITTESTS=FALSE \
+            -DENABLE_GETTEXT=TRUE -DENABLE_LEVELDB=OFF -DENABLE_POSTGRESQL=OFF -DENABLE_REDIS=OFF \
+            -DJPEG_LIBRARY="$deps/lib/libjpeg.a" -DJPEG_INCLUDE_DIR="$deps/include" \
+            -DPNG_LIBRARY="$deps/lib/libpng.a" -DPNG_PNG_INCLUDE_DIR="$deps/include" \
+            -DFREETYPE_LIBRARY="$deps/lib/libfreetype.a" -DFREETYPE_INCLUDE_DIRS="$deps/include/freetype2" \
+            -DGETTEXT_INCLUDE_DIR="$deps/include" -DGETTEXT_LIBRARY="$deps/lib/libintl.a" \
+            -DLUA_LIBRARY="$deps/lib/libluajit-5.1.a" -DLUA_INCLUDE_DIR="$deps/include/luajit-2.1" \
+            -DOGG_LIBRARY="$deps/lib/libogg.a" -DOGG_INCLUDE_DIR="$deps/include" \
+            -DVORBIS_LIBRARY="$deps/lib/libvorbis.a" -DVORBISFILE_LIBRARY="$deps/lib/libvorbisfile.a" \
+            -DVORBIS_INCLUDE_DIR="$deps/include" -DOPENAL_LIBRARY="$deps/lib/libopenal.a" \
+            -DOPENAL_INCLUDE_DIR="$deps/include/AL" -DZSTD_LIBRARY="$deps/lib/libzstd.a" \
+            -DZSTD_INCLUDE_DIR="$deps/include" -DGMP_LIBRARY="$deps/lib/libgmp.a" \
+            -DGMP_INCLUDE_DIR="$deps/include" -DJSON_LIBRARY="$deps/lib/libjsoncpp.a" \
+            -DJSON_INCLUDE_DIR="$deps/include" -DCMAKE_EXE_LINKER_FLAGS=-lbz2
+          cmake --build build-macos --parallel 3
+          cmake --install build-macos
+      - name: Package and check app
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/godclient-install/luanti.app"
+          test -x "$app/Contents/MacOS/luanti"
+          "$app/Contents/MacOS/luanti" --version
+          mv "$app" "$RUNNER_TEMP/GodClient.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/GodClient.app" "GodClient-macOS-${TARGET_ARCH}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GodClient-macOS-${{ matrix.arch }}
+          path: GodClient-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
